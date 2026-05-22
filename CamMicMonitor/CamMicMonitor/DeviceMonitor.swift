@@ -179,14 +179,14 @@ class DeviceMonitor: ObservableObject {
             
             let response = alert.runModal()
             
-            switch response {
-            case .alertFirstButtonReturn:
+            switch response.rawValue {
+            case 1000:
                 break
-            case .alertSecondButtonReturn:
+            case 1001:
                 self.permissionManager.setPermission(.allow, for: usage.bundleID, appName: usage.appName)
-            case .alertThirdButtonReturn:
+            case 1002:
                 self.terminateApp(pid: usage.processID)
-            case .alertFourthButtonReturn:
+            case 1003:
                 self.permissionManager.setPermission(.deny, for: usage.bundleID, appName: usage.appName)
                 self.terminateApp(pid: usage.processID)
             default:
