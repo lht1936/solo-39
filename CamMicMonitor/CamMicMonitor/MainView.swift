@@ -58,6 +58,8 @@ struct MainView: View {
 struct ActiveAppsView: View {
     @EnvironmentObject var monitor: DeviceMonitor
     @EnvironmentObject var permissionManager: PermissionManager
+    @State private var runningApps: [NSRunningApplication] = []
+    @State private var timer: Timer?
     
     var body: some View {
         VStack {
@@ -75,21 +77,124 @@ struct ActiveAppsView: View {
             }
             .padding()
             
-            if monitor.activeApps.isEmpty {
-                VStack {
-                    Image(systemName: "video.slash")
-                        .font(.largeTitle)
-                        .foregroundColor(.secondary)
-                    Text("当前没有应用使用摄像头或麦克风")
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxHeight: .infinity)
-            } else {
+            if monitor.isCameraActive || monitor.isMicrophoneActive {
+                Text("⚠️ 设备正在使用中")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .padding(.bottom, 4)
+            }
+            
+            if !monitor.activeApps.isEmpty {
+                Text("检测到的应用:")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                
                 List(monitor.activeApps) { usage in
                     ActiveAppRowView(usage: usage)
                         .environmentObject(permissionManager)
                 }
+                .frame(maxHeight: 150)
             }
+            
+            Text("运行中的应用 (快速管理):")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                .padding(.top, 8)
+            
+            List(runningApps, id: \.processIdentifier) { app in
+                if let bundleID = app.bundleIdentifier,
+                   let appName = app.localizedName,
+                   app.activationPolicy == .regular {
+                    RunningAppRowView(
+                        bundleID: bundleID,
+                        appName: appName,
+                        pid: app.processIdentifier
+                    )
+                    .environmentObject(permissionManager)
+                }
+            }
+        }
+        .onAppear {
+            refreshRunningApps()
+            timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in
+                refreshRunningApps()
+            }
+        }
+        .onDisappear {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+    
+    private func refreshRunningApps() {
+        runningApps = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .prefix(10)
+            .map { $0 }
+    }
+}
+
+struct RunningAppRowView: View {
+    let bundleID: String
+    let appName: String
+    let pid: pid_t
+    @EnvironmentObject var permissionManager: PermissionManager
+    
+    private var currentStatus: PermissionStatus {
+        permissionManager.checkPermission(for: bundleID)
+    }
+    
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(appName)
+                    .font(.subheadline)
+                Text(bundleID)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            
+            Spacer()
+            
+            Menu {
+                switch currentStatus {
+                case .allow:
+                    Button("从白名单移除") {
+                        permissionManager.removePermission(for: bundleID)
+                    }
+                case .deny:
+                    Button("从黑名单移除") {
+                        permissionManager.removePermission(for: bundleID)
+                    }
+                case .ask:
+                    Button("添加到白名单") {
+                        permissionManager.setPermission(.allow, for: bundleID, appName: appName)
+                    }
+                    Button("添加到黑名单") {
+                        permissionManager.setPermission(.deny, for: bundleID, appName: appName)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 8, height: 8)
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+            .menuStyle(.borderlessButton)
+        }
+    }
+    
+    private var statusColor: Color {
+        switch currentStatus {
+        case .allow: return .green
+        case .deny: return .red
+        case .ask: return .gray
         }
     }
 }

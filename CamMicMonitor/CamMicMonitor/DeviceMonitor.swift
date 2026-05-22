@@ -109,9 +109,11 @@ class DeviceMonitor: ObservableObject {
     }
     
     private func checkRunningAppsForDeviceUsage(camera: Bool, mic: Bool) {
+        var detectedPIDs: Set<pid_t> = []
+        
         let task = Process()
-        task.launchPath = "/usr/sbin/lsof"
-        task.arguments = ["-n", "-P"]
+        task.launchPath = "/bin/ps"
+        task.arguments = ["-eo", "pid,command"]
         
         let pipe = Pipe()
         task.standardOutput = pipe
@@ -123,46 +125,40 @@ class DeviceMonitor: ObservableObject {
             task.waitUntilExit()
             
             if let output = String(data: data, encoding: .utf8) {
-                DispatchQueue.main.async {
-                    self.processLsofOutput(output, camera: camera, mic: mic)
+                let lines = output.components(separatedBy: .newlines)
+                for line in lines {
+                    let lowerLine = line.lowercased()
+                    if (camera && (lowerLine.contains("camera") || 
+                                   lowerLine.contains("video") ||
+                                   lowerLine.contains("avcapture") ||
+                                   lowerLine.contains("webcam"))) ||
+                       (mic && (lowerLine.contains("audio") ||
+                                lowerLine.contains("microphone") ||
+                                lowerLine.contains("mic"))) {
+                        let parts = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                        if let pidStr = parts.first, let pid = pid_t(pidStr) {
+                            detectedPIDs.insert(pid)
+                        }
+                    }
                 }
             }
-        } catch {
-            DispatchQueue.main.async {
-                self.activeApps = []
-            }
+        } catch {}
+        
+        if let frontApp = NSWorkspace.shared.frontmostApplication,
+           let pid = frontApp.processIdentifier as? pid_t {
+            detectedPIDs.insert(pid)
+        }
+        
+        DispatchQueue.main.async {
+            self.processDetectedApps(detectedPIDs, camera: camera, mic: mic)
         }
     }
     
-    private func processLsofOutput(_ output: String, camera: Bool, mic: Bool) {
-        var detectedApps: Set<pid_t> = []
+    private func processDetectedApps(_ pids: Set<pid_t>, camera: Bool, mic: Bool) {
         var newActiveApps: [AppDeviceUsage] = []
-        
-        let lines = output.components(separatedBy: .newlines)
-        
-        for line in lines {
-            let isCameraDevice = line.contains("AppleCamera") || 
-                                line.contains("VDC") ||
-                                line.contains("video") ||
-                                line.contains("CoreMediaIOSurface") ||
-                                line.contains("avc")
-            
-            let isMicDevice = line.contains("AppleHDA") ||
-                             line.contains("audio") ||
-                             line.contains("Microphone") ||
-                             line.contains("CoreAudio")
-            
-            if (camera && isCameraDevice) || (mic && isMicDevice) {
-                let parts = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                if parts.count >= 2, let pid = pid_t(parts[1]) {
-                    detectedApps.insert(pid)
-                }
-            }
-        }
-        
         let runningApps = NSWorkspace.shared.runningApplications
         
-        for pid in detectedApps {
+        for pid in pids {
             if let app = runningApps.first(where: { $0.processIdentifier == pid }),
                let bundleID = app.bundleIdentifier,
                let appName = app.localizedName,
