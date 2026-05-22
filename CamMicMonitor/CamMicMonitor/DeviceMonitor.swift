@@ -92,64 +92,106 @@ class DeviceMonitor: ObservableObject {
     }
     
     private func updateActiveApps(cameraActive: Bool, micActive: Bool) {
-        let runningApps = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular }
-        
-        var newActiveApps: [AppDeviceUsage] = []
-        
-        for app in runningApps {
-            guard let bundleID = app.bundleIdentifier,
-                  let appName = app.localizedName else { continue }
-            
-            var usingCamera = false
-            var usingMicrophone = false
-            
-            if cameraActive || micActive {
-                let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
-                for window in windows {
-                    if let windowOwnerPID = window[kCGWindowOwnerPID as String] as? pid_t,
-                       windowOwnerPID == app.processIdentifier {
-                        if cameraActive {
-                            usingCamera = true
-                        }
-                        if micActive {
-                            usingMicrophone = true
-                        }
-                        break
-                    }
-                }
+        if cameraActive || micActive {
+            DispatchQueue.global(qos: .background).async { [weak self] in
+                self?.checkRunningAppsForDeviceUsage(camera: cameraActive, mic: micActive)
             }
-            
-            if usingCamera || usingMicrophone {
-                let usage = AppDeviceUsage(
-                    bundleID: bundleID,
-                    appName: appName,
-                    processID: app.processIdentifier,
-                    isUsingCamera: usingCamera,
-                    isUsingMicrophone: usingMicrophone,
-                    startTime: Date()
-                )
-                
-                newActiveApps.append(usage)
-                
-                if !activeApps.contains(where: { $0.bundleID == bundleID }) {
-                    handleNewActiveApp(usage)
-                }
-                
-                historyManager.recordUsage(
-                    bundleID: bundleID,
-                    appName: appName,
-                    deviceType: usingCamera ? .camera : .microphone
-                )
+        } else {
+            DispatchQueue.main.async {
+                self.activeApps = []
             }
         }
-        
-        activeApps = newActiveApps
         
         NotificationCenter.default.post(
             name: NSNotification.Name("DeviceStatusChanged"),
             object: nil
         )
+    }
+    
+    private func checkRunningAppsForDeviceUsage(camera: Bool, mic: Bool) {
+        let task = Process()
+        task.launchPath = "/usr/sbin/lsof"
+        task.arguments = ["-n", "-P"]
+        
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = Pipe()
+        
+        do {
+            try task.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            
+            if let output = String(data: data, encoding: .utf8) {
+                DispatchQueue.main.async {
+                    self.processLsofOutput(output, camera: camera, mic: mic)
+                }
+            }
+        } catch {
+            DispatchQueue.main.async {
+                self.activeApps = []
+            }
+        }
+    }
+    
+    private func processLsofOutput(_ output: String, camera: Bool, mic: Bool) {
+        var detectedApps: Set<pid_t> = []
+        var newActiveApps: [AppDeviceUsage] = []
+        
+        let lines = output.components(separatedBy: .newlines)
+        
+        for line in lines {
+            let isCameraDevice = line.contains("AppleCamera") || 
+                                line.contains("VDC") ||
+                                line.contains("video") ||
+                                line.contains("CoreMediaIOSurface") ||
+                                line.contains("avc")
+            
+            let isMicDevice = line.contains("AppleHDA") ||
+                             line.contains("audio") ||
+                             line.contains("Microphone") ||
+                             line.contains("CoreAudio")
+            
+            if (camera && isCameraDevice) || (mic && isMicDevice) {
+                let parts = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                if parts.count >= 2, let pid = pid_t(parts[1]) {
+                    detectedApps.insert(pid)
+                }
+            }
+        }
+        
+        let runningApps = NSWorkspace.shared.runningApplications
+        
+        for pid in detectedApps {
+            if let app = runningApps.first(where: { $0.processIdentifier == pid }),
+               let bundleID = app.bundleIdentifier,
+               let appName = app.localizedName,
+               app.activationPolicy == .regular {
+                
+                let usage = AppDeviceUsage(
+                    bundleID: bundleID,
+                    appName: appName,
+                    processID: pid,
+                    isUsingCamera: camera,
+                    isUsingMicrophone: mic,
+                    startTime: Date()
+                )
+                
+                if !activeApps.contains(where: { $0.bundleID == bundleID }) {
+                    handleNewActiveApp(usage)
+                }
+                
+                newActiveApps.append(usage)
+                
+                historyManager.recordUsage(
+                    bundleID: bundleID,
+                    appName: appName,
+                    deviceType: camera ? .camera : .microphone
+                )
+            }
+        }
+        
+        activeApps = newActiveApps
     }
     
     private func handleNewActiveApp(_ usage: AppDeviceUsage) {
